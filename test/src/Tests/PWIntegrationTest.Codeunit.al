@@ -390,6 +390,208 @@ codeunit 99209 "PW Integration Test"
         LibraryAssert.IsTrue(IsNullGuid(BatchId), 'Zero records should return null GUID');
     end;
 
+    [Test]
+    procedure RunForRecordsKeepsFiltersFromOtherGroups()
+    // [SCENARIO 8.7] Filters set in another filter group also apply in the worker sessions
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        TestHelper: Codeunit "PW Test Helper";
+        TestBatch: Record "PW Batch";
+        RecRef: RecordRef;
+        Results: List of [JsonObject];
+        Errors: List of [Text];
+        Payload: JsonObject;
+        ResultObj: JsonObject;
+        ActualTotal: Integer;
+    begin
+        TestHelper.CreateSourceBatches('PW_TEST_GROUPS', 6, TestBatch);
+        TestBatch.FindFirst();
+        TestBatch.Status := "PW Batch Status"::Failed;
+        TestBatch.Modify();
+        Commit();
+
+        TestBatch.FilterGroup(2);
+        TestBatch.SetRange(Status, "PW Batch Status"::Pending);
+        TestBatch.FilterGroup(0);
+        RecRef.GetTable(TestBatch);
+
+        LibraryAssert.IsTrue(
+            Coordinator.SetThreads(2).SetBatchTimeout(30).RunAndWaitForRecords(
+                "PW Worker Type"::TestRecordWorker, RecRef, Payload, true, Results, Errors),
+            'Batch should complete');
+
+        foreach ResultObj in Results do
+            ActualTotal += ResultObj.GetInteger('RecordCount');
+        LibraryAssert.AreEqual(5, ActualTotal, 'The record excluded by filter group 2 should not be processed');
+
+        TestBatch.Reset();
+        TestBatch.SetRange("Company Name", 'PW_TEST_GROUPS');
+        TestBatch.DeleteAll();
+        Commit();
+    end;
+
+    [Test]
+    procedure RunForRecordsVisitsEachRecordOnce()
+    // [SCENARIO 8.8] With a descending non-primary sort and an active filter group 2, every record
+    // is processed exactly once and the caller's RecordRef is left as it was
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        TestHelper: Codeunit "PW Test Helper";
+        TestBatch: Record "PW Batch";
+        RecRef: RecordRef;
+        Results: List of [JsonObject];
+        Errors: List of [Text];
+        Visited: List of [Text];
+        Payload: JsonObject;
+        ResultObj: JsonObject;
+        Token: JsonToken;
+        PositionBefore: Text;
+        ViewBefore: Text;
+        i: Integer;
+    begin
+        TestHelper.CreateSourceBatches('PW_TEST_ORDER', 7, TestBatch);
+        TestBatch.FindSet();
+        repeat
+            TestBatch."Created At" := CreateDateTime(20260101D, 120000T) + (i div 2) * 60000;
+            TestBatch.Modify();
+            i += 1;
+        until TestBatch.Next() = 0;
+        Commit();
+
+        TestBatch.SetCurrentKey("Created At");
+        TestBatch.Ascending(false);
+        RecRef.GetTable(TestBatch);
+        RecRef.FilterGroup(2);
+        RecRef.Field(TestBatch.FieldNo(Status)).SetRange("PW Batch Status"::Pending);
+        RecRef.FindLast();
+        PositionBefore := RecRef.GetPosition(false);
+        ViewBefore := RecRef.GetView(false);
+
+        LibraryAssert.IsTrue(
+            Coordinator.SetThreads(3).SetBatchTimeout(30).RunAndWaitForRecords(
+                "PW Worker Type"::TestRecordWorker, RecRef, Payload, true, Results, Errors),
+            'Batch should complete');
+
+        LibraryAssert.AreEqual(3, Results.Count(), 'Should have 3 chunks');
+        foreach ResultObj in Results do begin
+            ResultObj.Get('Positions', Token);
+            foreach Token in Token.AsArray() do begin
+                LibraryAssert.IsFalse(Visited.Contains(Token.AsValue().AsText()), 'No record should be processed twice');
+                Visited.Add(Token.AsValue().AsText());
+            end;
+        end;
+        LibraryAssert.AreEqual(7, Visited.Count(), 'Every record should be processed');
+
+        LibraryAssert.AreEqual(2, RecRef.FilterGroup(), 'Filter group should be restored');
+        LibraryAssert.AreEqual(ViewBefore, RecRef.GetView(false), 'Filters should not change');
+        LibraryAssert.AreEqual(PositionBefore, RecRef.GetPosition(false), 'Position should not change');
+
+        TestBatch.Reset();
+        TestBatch.SetRange("Company Name", 'PW_TEST_ORDER');
+        TestBatch.DeleteAll();
+        Commit();
+    end;
+
+    [Test]
+    procedure LongWorkerCompletesWithoutSessionTimeout()
+    // [SCENARIO 13.4] With default settings, the dead-session check does not fail a slow worker
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        Items: List of [Text];
+        Errors: List of [Text];
+        Results: List of [JsonObject];
+        Payload: JsonObject;
+    begin
+        Items.Add('SlowItem');
+        Payload.Add('WorkDurationMs', 7000);
+
+        LibraryAssert.IsTrue(
+            Coordinator.SetThreads(1).SetBatchTimeout(60).SetPollInterval(100).RunAndWaitForList(
+                "PW Worker Type"::Sample, Items, Payload, true, Results, Errors),
+            'Slow worker should complete');
+    end;
+
+    [Test]
+    procedure RunStoresRecoveryData()
+    // [SCENARIO 17.3] The batch keeps its session timeout and each chunk its server instance,
+    // so that Recover works from any session
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        Batch: Record "PW Batch";
+        Chunk: Record "PW Batch Chunk";
+        Items: List of [Text];
+        BatchId: Guid;
+    begin
+        Items.Add('X');
+        BatchId := Coordinator.SetThreads(1).SetBatchTimeout(30).SetSessionTimeout(30000)
+            .RunForList("PW Worker Type"::TestWorker, Items);
+
+        Batch.Get(BatchId);
+        LibraryAssert.AreEqual(30000, Batch."Session Timeout (ms)", 'Session timeout should be stored');
+        Chunk.Get(BatchId, 1);
+        LibraryAssert.AreEqual(ServiceInstanceId(), Chunk."Server Instance Id", 'Server instance should be stored');
+
+        Coordinator.WaitForCompletion(BatchId);
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure ChunkStatusMatchesSavedWork()
+    // [SCENARIO 17.4] If a chunk is marked Failed while its worker still runs, the worker's
+    // changes are discarded. Otherwise a retry would repeat them.
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        TestHelper: Codeunit "PW Test Helper";
+        Chunk: Record "PW Batch Chunk";
+        MarkerBatch: Record "PW Batch";
+        Chunks: List of [JsonObject];
+        BatchId: Guid;
+        ChunkSessionId: Integer;
+        Deadline: DateTime;
+    begin
+        MarkerBatch.SetRange("Company Name", 'PW_TEST_LATE');
+        MarkerBatch.DeleteAll();
+        Commit();
+
+        Chunks.Add(TestHelper.BuildWritePayload('PW_TEST_LATE', 5000, false));
+        BatchId := Coordinator.RunForChunks("PW Worker Type"::TestWriteWorker, Chunks);
+
+        Deadline := CurrentDateTime() + 30000;
+        repeat
+            Sleep(100);
+            SelectLatestVersion();
+            Chunk.Get(BatchId, 1);
+        until (Chunk.Status <> "PW Chunk Status"::Pending) or (CurrentDateTime() > Deadline);
+        LibraryAssert.IsTrue(Chunk.Status = "PW Chunk Status"::Running, 'Worker should be running');
+        ChunkSessionId := Chunk."Session Id";
+
+        // The lock may only be granted after the worker has finished. The chunk is
+        // then Completed and must keep its work.
+        Chunk.ReadIsolation := IsolationLevel::UpdLock;
+        Chunk.Get(BatchId, 1);
+        if Chunk.Status = "PW Chunk Status"::Running then begin
+            Chunk.Status := "PW Chunk Status"::Failed;
+            Chunk.Modify();
+        end;
+        Commit();
+
+        Deadline := CurrentDateTime() + 30000;
+        while Session.IsSessionActive(ChunkSessionId) and (CurrentDateTime() < Deadline) do
+            Sleep(100);
+
+        SelectLatestVersion();
+        Chunk.Get(BatchId, 1);
+        LibraryAssert.AreEqual(
+            Chunk.Status = "PW Chunk Status"::Completed,
+            TestHelper.CountMarkers('PW_TEST_LATE') = 1,
+            'Work should be saved only if the chunk is Completed');
+
+        Coordinator.Cleanup(BatchId);
+        MarkerBatch.DeleteAll();
+        Commit();
+    end;
+
     #endregion
 
     #region Error Handling
@@ -996,6 +1198,25 @@ codeunit 99209 "PW Integration Test"
             'Batch should be cleaned up even after failure');
 
         Commit();
+    end;
+
+    [Test]
+    procedure RunAndWaitWithAutoCleanupCanRunTwice()
+    // [SCENARIO 11.11] AutoCleanup leaves no open write transaction, so a second run can start
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        Items: List of [Text];
+        Payload: JsonObject;
+        Results: List of [JsonObject];
+        i: Integer;
+    begin
+        Items.Add('X');
+        Coordinator.SetThreads(1).SetBatchTimeout(30);
+
+        for i := 1 to 2 do
+            LibraryAssert.IsTrue(
+                Coordinator.RunAndWaitForList("PW Worker Type"::TestWorker, Items, Payload, true, Results),
+                'Each run should complete');
     end;
 
     #endregion

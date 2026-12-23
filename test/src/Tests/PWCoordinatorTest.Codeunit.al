@@ -603,7 +603,7 @@ codeunit 99202 "PW Coordinator Test"
     [Test]
     procedure WaitForCompletionRecoversDeadRunningChunk()
     // [SCENARIO 14.2] Running chunk whose session no longer exists is marked Failed
-    // once the session timeout plus margin has elapsed
+    // and its error is reported
     var
         Coordinator: Codeunit "PW Batch Coordinator";
         Errors: List of [Text];
@@ -669,9 +669,336 @@ codeunit 99202 "PW Coordinator Test"
         LibraryAssert.ExpectedError('Cannot wait for a parallel batch while a write transaction is active');
     end;
 
+    [Test]
+    procedure WaitForCompletionRecoversDeadRunningChunkWithoutSessionTimeout()
+    // [SCENARIO 14.5] A dead Running session is recovered even if SetSessionTimeout was never called
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Running, 99999999);
+        Commit(); // WaitForCompletion requires a clean transaction state
+
+        LibraryAssert.IsFalse(
+            Coordinator.SetPollInterval(100).SetBatchTimeout(15).WaitForCompletion(BatchId),
+            'Batch with a dead running session should fail');
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Failed,
+            'Status should be Failed');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure RecoverFailsDeadRunningChunk()
+    // [SCENARIO 14.6] Recover repairs a batch with a dead session without waiting
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Running, 99999999);
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Failed,
+            'Status should be Failed');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure RecoverReconcilesStalledCounters()
+    // [SCENARIO 14.7] Recover recounts a batch whose chunks are all finished
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        TestHelper.CreateSimpleChunk(BatchId, 1, "PW Chunk Status"::Completed);
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Completed,
+            'Status should be Completed');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure RecoverLeavesQueuedChunkWithoutSessionTimeout()
+    // [SCENARIO 14.8] Recover does not fail a queued chunk when no session timeout is known
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Pending, 99999999);
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Running,
+            'Status should still be Running');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure RecoverFailsDeadChunksOfAnotherServerInstance()
+    // [SCENARIO 14.9] Running and timed-out Pending chunks are recovered after their server instance is gone
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        Batch: Record "PW Batch";
+        Chunk: Record "PW Batch Chunk";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 2, 0, 0);
+        Batch.Get(BatchId);
+        Batch."Session Timeout (ms)" := 1000;
+        Batch."Created At" := CurrentDateTime() - 3600000;
+        Batch.Modify();
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Pending, 99999999);
+        TestHelper.CreateChunkWithSession(BatchId, 2, "PW Chunk Status"::Running, 99999999);
+        Chunk.SetRange("Batch Id", BatchId);
+        Chunk.ModifyAll("Server Instance Id", ServiceInstanceId() + 100000);
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Failed,
+            'Status should be Failed');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure RecoverKeepsChunkOfLiveSession()
+    // [SCENARIO 14.10] Recover does not fail a Running chunk whose session is alive
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Running, SessionId());
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Running,
+            'Status should still be Running');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure WaitForCompletionKeepsChunkOfLiveSession()
+    // [SCENARIO 14.11] The dead-session check, now active by default, leaves a slow but live worker alone
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Running, SessionId());
+        Commit(); // WaitForCompletion requires a clean transaction state
+
+        // The check first runs after 2 seconds, so wait longer than that.
+        LibraryAssert.IsFalse(
+            Coordinator.SetPollInterval(100).SetBatchTimeout(4).WaitForCompletion(BatchId),
+            'Waiting should time out');
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Running,
+            'Status should still be Running');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure RecoverKeepsCompletedChunks()
+    // [SCENARIO 14.12] Recover fails only the dead chunk, so the batch becomes PartialFailure
+    var
+        Batch: Record "PW Batch";
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 2, 0, 0);
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Completed, 99999999);
+        TestHelper.CreateChunkWithSession(BatchId, 2, "PW Chunk Status"::Running, 99999999);
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+
+        Batch.Get(BatchId);
+        LibraryAssert.IsTrue(Batch.Status = "PW Batch Status"::PartialFailure, 'Status should be PartialFailure');
+        LibraryAssert.AreEqual(1, Batch."Completed Chunks", 'Completed chunk should be kept');
+        LibraryAssert.AreEqual(1, Batch."Failed Chunks", 'Dead chunk should be failed');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure RecoverIgnoresFinishedAndMissingBatches()
+    // [SCENARIO 14.13] Recover does nothing for a finished batch, an unknown id or a null GUID
+    var
+        Chunk: Record "PW Batch Chunk";
+        Coordinator: Codeunit "PW Batch Coordinator";
+        NullId: Guid;
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Completed, 1, 1, 0);
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Running, 99999999);
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+        Coordinator.Recover(CreateGuid());
+        Coordinator.Recover(NullId);
+
+        Chunk.Get(BatchId, 1);
+        LibraryAssert.IsTrue(Chunk.Status = "PW Chunk Status"::Running, 'Chunk of a finished batch should not change');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure RecoverErrorsInsideWriteTransaction()
+    // [SCENARIO 14.14] Recover refuses to run on top of the caller's pending changes
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatch("PW Batch Status"::Running);
+
+        asserterror Coordinator.Recover(BatchId);
+
+        LibraryAssert.ExpectedError('while a write transaction is active');
+    end;
+
+    [Test]
+    procedure RecoverUsesStoredTimeoutForPendingChunk()
+    // [SCENARIO 14.15] A Pending chunk fails only after the session timeout stored on the batch has passed
+    var
+        Batch: Record "PW Batch";
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        Batch.Get(BatchId);
+        Batch."Session Timeout (ms)" := 600000;
+        Batch.Modify();
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Pending, 99999999);
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Running,
+            'Chunk may still be queued before the timeout');
+
+        Batch.Get(BatchId);
+        Batch."Created At" := CurrentDateTime() - 3600000;
+        Batch.Modify();
+        Commit(); // Recover requires a clean transaction state
+
+        Coordinator.Recover(BatchId);
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Failed,
+            'Chunk should be failed after the timeout');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
     #endregion
 
     #region Configuration Validation
+
+    [Test]
+    procedure RunForRecordsRejectsTemporaryRecords()
+    // [SCENARIO 15.5] RunForRecords rejects a temporary RecordRef
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        TempBatch: Record "PW Batch" temporary;
+        RecRef: RecordRef;
+    begin
+        TempBatch.Id := CreateGuid();
+        TempBatch.Insert();
+        RecRef.GetTable(TempBatch);
+
+        asserterror Coordinator.RunForRecords("PW Worker Type"::TestRecordWorker, RecRef);
+
+        LibraryAssert.ExpectedError('does not support temporary records');
+    end;
+
+    [Test]
+    procedure RunForRecordsRejectsMarkedOnly()
+    // [SCENARIO 15.6] RunForRecords rejects a RecordRef filtered by marks
+    var
+        Coordinator: Codeunit "PW Batch Coordinator";
+        RecRef: RecordRef;
+    begin
+        RecRef.Open(Database::"PW Batch");
+        RecRef.MarkedOnly(true);
+
+        asserterror Coordinator.RunForRecords("PW Worker Type"::TestRecordWorker, RecRef);
+
+        LibraryAssert.ExpectedError('does not support MarkedOnly');
+    end;
+
+    [Test]
+    procedure RunForRecordsRejectsMarkedRecordVariable()
+    // [SCENARIO 15.8] Marks set on a Record, as SetSelectionFilter does, are still detected after GetTable
+    var
+        SourceBatch: Record "PW Batch";
+        Coordinator: Codeunit "PW Batch Coordinator";
+        RecRef: RecordRef;
+    begin
+        TestHelper.CreateSourceBatches('PW_TEST_MARKED', 3, SourceBatch);
+        SourceBatch.FindFirst();
+        SourceBatch.Mark(true);
+        SourceBatch.MarkedOnly(true);
+        RecRef.GetTable(SourceBatch);
+        Commit(); // RunForRecords requires a clean transaction state
+
+        asserterror Coordinator.RunForRecords("PW Worker Type"::TestRecordWorker, RecRef);
+
+        LibraryAssert.ExpectedError('does not support MarkedOnly');
+        SourceBatch.MarkedOnly(false);
+        SourceBatch.DeleteAll();
+        Commit();
+    end;
+
+    [Test]
+    procedure RunForRecordsRejectsOtherCompany()
+    // [SCENARIO 15.7] RunForRecords rejects a RecordRef of another company
+    var
+        Company: Record Company;
+        Coordinator: Codeunit "PW Batch Coordinator";
+        RecRef: RecordRef;
+    begin
+        Company.SetFilter(Name, '<>%1', CompanyName());
+        Company.FindFirst();
+        RecRef.Open(Database::"PW Batch", false, Company.Name);
+
+        asserterror Coordinator.RunForRecords("PW Worker Type"::TestRecordWorker, RecRef);
+
+        LibraryAssert.ExpectedError('can only process records of the current company');
+    end;
 
     [Test]
     procedure SetThreadsRejectsZero()

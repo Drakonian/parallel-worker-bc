@@ -38,6 +38,11 @@
           <note from="Developer" annotates="general" priority="2"></note>
           <note from="Xliff Generator" annotates="general" priority="3">Table PW Batch - Field Id - Property Caption</note>
         </trans-unit>
+        <trans-unit id="Table 81845829 - Field 970911870 - Property 2879900210" size-unit="char" translate="yes" xml:space="preserve">
+          <source>Session Timeout (ms)</source>
+          <note from="Developer" annotates="general" priority="2"></note>
+          <note from="Xliff Generator" annotates="general" priority="3">Table PW Batch - Field Session Timeout (ms) - Property Caption</note>
+        </trans-unit>
         <trans-unit id="Table 81845829 - Field 513339096 - Property 2879900210" size-unit="char" translate="yes" xml:space="preserve">
           <source>Status</source>
           <note from="Developer" annotates="general" priority="2"></note>
@@ -103,6 +108,11 @@
           <note from="Developer" annotates="general" priority="2"></note>
           <note from="Xliff Generator" annotates="general" priority="3">Table PW Batch Chunk - Field Result Payload - Property Caption</note>
         </trans-unit>
+        <trans-unit id="Table 4076146500 - Field 2907113995 - Property 2879900210" size-unit="char" translate="yes" xml:space="preserve">
+          <source>Server Instance Id</source>
+          <note from="Developer" annotates="general" priority="2"></note>
+          <note from="Xliff Generator" annotates="general" priority="3">Table PW Batch Chunk - Field Server Instance Id - Property Caption</note>
+        </trans-unit>
         <trans-unit id="Table 4076146500 - Field 2897649021 - Property 2879900210" size-unit="char" translate="yes" xml:space="preserve">
           <source>Session Id</source>
           <note from="Developer" annotates="general" priority="2"></note>
@@ -123,6 +133,16 @@
           <note from="Developer" annotates="general" priority="2"></note>
           <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Batch Coordinator - NamedType InvalidThreadCountErr</note>
         </trans-unit>
+        <trans-unit id="Codeunit 797980843 - NamedType 2255023923" size-unit="char" translate="yes" xml:space="preserve">
+          <source>RunForRecords does not support MarkedOnly. Marks are not visible to background sessions. Use filters, or pass the record keys to RunForList.</source>
+          <note from="Developer" annotates="general" priority="2"></note>
+          <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Batch Coordinator - NamedType MarkedOnlyRecordRefErr</note>
+        </trans-unit>
+        <trans-unit id="Codeunit 797980843 - NamedType 625636342" size-unit="char" translate="yes" xml:space="preserve">
+          <source>RunForRecords can only process records of the current company, but the RecordRef points to company %1.</source>
+          <note from="Developer" annotates="general" priority="2">%1 = company name</note>
+          <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Batch Coordinator - NamedType OtherCompanyRecordRefErr</note>
+        </trans-unit>
         <trans-unit id="Codeunit 797980843 - NamedType 3558797986" size-unit="char" translate="yes" xml:space="preserve">
           <source>The payload key %1 is not allowed. Keys prefixed with $ are reserved for the framework.</source>
           <note from="Developer" annotates="general" priority="2">%1 = JSON key name</note>
@@ -133,8 +153,13 @@
           <note from="Developer" annotates="general" priority="2"></note>
           <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Batch Coordinator - NamedType SessionTerminatedErr</note>
         </trans-unit>
+        <trans-unit id="Codeunit 797980843 - NamedType 1042376590" size-unit="char" translate="yes" xml:space="preserve">
+          <source>RunForRecords does not support temporary records. Background sessions cannot see them and would process the physical table instead.</source>
+          <note from="Developer" annotates="general" priority="2"></note>
+          <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Batch Coordinator - NamedType TemporaryRecordRefErr</note>
+        </trans-unit>
         <trans-unit id="Codeunit 797980843 - NamedType 2503317769" size-unit="char" translate="yes" xml:space="preserve">
-          <source>Cannot wait for a parallel batch while a write transaction is active. WaitForCompletion may commit internally during recovery, which would silently commit your changes.</source>
+          <source>Cannot wait for a parallel batch while a write transaction is active. Recovery may commit internally, which would silently commit your changes.</source>
           <note from="Developer" annotates="general" priority="2"></note>
           <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Batch Coordinator - NamedType WaitWriteTransactionErr</note>
         </trans-unit>
@@ -148,6 +173,11 @@
           <note from="Developer" annotates="general" priority="2">%1 = JSON key name</note>
           <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Chunk Context - NamedType KeyNotFoundErr</note>
         </trans-unit>
+        <trans-unit id="Codeunit 914310053 - NamedType 3285927092" size-unit="char" translate="yes" xml:space="preserve">
+          <source>Call GetRecordRef before NextRecord.</source>
+          <note from="Developer" annotates="general" priority="2"></note>
+          <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Chunk Context - NamedType NoCurrentRecordErr</note>
+        </trans-unit>
         <trans-unit id="Codeunit 914310053 - NamedType 2706800192" size-unit="char" translate="yes" xml:space="preserve">
           <source>Chunk context has not been initialized.</source>
           <note from="Developer" annotates="general" priority="2"></note>
@@ -159,7 +189,7 @@
           <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Chunk Context - NamedType NotRecordChunkErr</note>
         </trans-unit>
         <trans-unit id="Codeunit 914310053 - NamedType 2954270052" size-unit="char" translate="yes" xml:space="preserve">
-          <source>The chunk's record range no longer matches the data: the filtered record set is empty or has shrunk since the batch was created.</source>
+          <source>The chunk's record range no longer matches the data: records in the range were added, removed or moved since the batch was created.</source>
           <note from="Developer" annotates="general" priority="2"></note>
           <note from="Xliff Generator" annotates="general" priority="3">Codeunit PW Chunk Context - NamedType RecordSetChangedErr</note>
         </trans-unit>

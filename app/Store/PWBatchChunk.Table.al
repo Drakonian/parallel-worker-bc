@@ -62,6 +62,11 @@ table 99001 "PW Batch Chunk"
             Caption = 'Completed At';
             DataClassification = SystemMetadata;
         }
+        field(12; "Server Instance Id"; Integer)
+        {
+            Caption = 'Server Instance Id';
+            DataClassification = SystemMetadata;
+        }
     }
 
     keys

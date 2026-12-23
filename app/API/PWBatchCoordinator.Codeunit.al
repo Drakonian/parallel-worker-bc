@@ -4,6 +4,7 @@
 codeunit 99000 "PW Batch Coordinator"
 {
     Access = Public;
+    Permissions = tabledata "Active Session" = r;
 
     var
         ThreadCount: Integer;
@@ -13,9 +14,12 @@ codeunit 99000 "PW Batch Coordinator"
         NextDeadSessionCheckAt: DateTime;
         StalledBatchSeen: Boolean;
         WriteTransactionErr: Label 'Cannot start a parallel batch while a write transaction is active. Commit or rollback your changes before calling RunFor* methods, otherwise they would be silently committed.';
-        WaitWriteTransactionErr: Label 'Cannot wait for a parallel batch while a write transaction is active. WaitForCompletion may commit internally during recovery, which would silently commit your changes.';
+        WaitWriteTransactionErr: Label 'Cannot wait for a parallel batch while a write transaction is active. Recovery may commit internally, which would silently commit your changes.';
         SessionTerminatedErr: Label 'Session terminated (timeout or server stop).';
         InvalidThreadCountErr: Label 'Thread count must be at least 1.';
+        TemporaryRecordRefErr: Label 'RunForRecords does not support temporary records. Background sessions cannot see them and would process the physical table instead.';
+        MarkedOnlyRecordRefErr: Label 'RunForRecords does not support MarkedOnly. Marks are not visible to background sessions. Use filters, or pass the record keys to RunForList.';
+        OtherCompanyRecordRefErr: Label 'RunForRecords can only process records of the current company, but the RecordRef points to company %1.', Comment = '%1 = company name';
         ReservedKeyErr: Label 'The payload key %1 is not allowed. Keys prefixed with $ are reserved for the framework.', Comment = '%1 = JSON key name';
 
     /// <summary>
@@ -95,18 +99,19 @@ codeunit 99000 "PW Batch Coordinator"
         BatchId: Guid;
         TotalCount: Integer;
         Threads: Integer;
-        ChunkSize: Integer;
-        ChunkCount: Integer;
         StartIdx: Integer;
         EndIdx: Integer;
+        StartPositions: List of [Text];
+        EndPositions: List of [Text];
+        RangeSizes: List of [Integer];
+        FilterGroupViews: JsonArray;
         ChunkPayload: JsonObject;
         PayloadText: Text;
-        FilterView: Text;
-        TableNo: Integer;
         i: Integer;
     begin
         GuardNoWriteTransaction();
         AssertNoReservedKeys(BasePayload);
+        AssertRecordRefSupported(RecRef);
 
         TotalCount := RecRef.Count();
         if TotalCount = 0 then
@@ -115,27 +120,30 @@ codeunit 99000 "PW Batch Coordinator"
         Threads := GetEffectiveThreadCount();
         if TotalCount < Threads then
             Threads := TotalCount;
-        ChunkSize := (TotalCount + Threads - 1) div Threads;
-        ChunkCount := (TotalCount + ChunkSize - 1) div ChunkSize;
+        SplitIntoRanges(RecRef, TotalCount, (TotalCount + Threads - 1) div Threads, StartPositions, EndPositions, RangeSizes);
+        if StartPositions.Count() = 0 then
+            exit;
 
-        BatchId := CreateBatch(WorkerType, ChunkCount);
+        BatchId := CreateBatch(WorkerType, StartPositions.Count());
         BasePayload.WriteTo(PayloadText);
-        FilterView := RecRef.GetView();
-        TableNo := RecRef.Number();
+        FilterGroupViews := GetOtherFilterGroupViews(RecRef);
 
         StartIdx := 1;
-        for i := 1 to ChunkCount do begin
-            EndIdx := StartIdx + ChunkSize - 1;
-            if EndIdx > TotalCount then
-                EndIdx := TotalCount;
+        for i := 1 to StartPositions.Count() do begin
+            EndIdx := StartIdx + RangeSizes.Get(i) - 1;
 
             Clear(ChunkPayload);
             ChunkPayload.ReadFrom(PayloadText);
             ChunkPayload.Add('$IsRecordChunk', true);
-            ChunkPayload.Add('$TableNo', TableNo);
-            ChunkPayload.Add('$FilterView', FilterView);
+            ChunkPayload.Add('$TableNo', RecRef.Number());
+            // Field numbers instead of captions: a worker session may run in another language.
+            ChunkPayload.Add('$FilterView', RecRef.GetView(false));
+            ChunkPayload.Add('$FilterGroup', RecRef.FilterGroup());
+            ChunkPayload.Add('$FilterGroupViews', FilterGroupViews);
             ChunkPayload.Add('$StartIndex', StartIdx);
             ChunkPayload.Add('$EndIndex', EndIdx);
+            ChunkPayload.Add('$StartPosition', StartPositions.Get(i));
+            ChunkPayload.Add('$EndPosition', EndPositions.Get(i));
 
             CreateChunk(BatchId, i, ChunkPayload);
 
@@ -284,7 +292,7 @@ codeunit 99000 "PW Batch Coordinator"
 
         Interval := GetEffectivePollInterval();
         StartTime := CurrentDateTime();
-        NextDeadSessionCheckAt := 0DT;
+        NextDeadSessionCheckAt := StartTime + 2000;
         StalledBatchSeen := false;
 
         repeat
@@ -298,10 +306,12 @@ codeunit 99000 "PW Batch Coordinator"
                     exit(false);
             end;
 
-            // If session timeout is configured and enough time has passed,
-            // check for sessions killed by the platform (hard kill leaves chunks in Running).
-            if ShouldCheckDeadSessions(StartTime) then
-                RecoverDeadSessions(BatchId);
+            // Sessions start — and die — at different times (queued sessions,
+            // staggered starts), so re-check periodically rather than once.
+            if CurrentDateTime() >= NextDeadSessionCheckAt then begin
+                RecoverDeadSessions(Batch);
+                NextDeadSessionCheckAt := CurrentDateTime() + 2000;
+            end;
 
             ReconcileStalledBatch(BatchId);
 
@@ -309,6 +319,33 @@ codeunit 99000 "PW Batch Coordinator"
                 exit(false);
             Sleep(Interval);
         until false;
+    end;
+
+    /// <summary>
+    /// Repairs a batch whose background sessions died, without waiting for it to finish.
+    /// Call it before IsFinished or GetStatus when polling instead of using WaitForCompletion.
+    /// Does nothing if the batch is healthy, already finished, or does not exist.
+    /// </summary>
+    /// <param name="BatchId">The batch identifier.</param>
+    /// <remarks>Must not be called while a write transaction is active — recovery commits internally.</remarks>
+    procedure Recover(BatchId: Guid)
+    var
+        Batch: Record "PW Batch";
+    begin
+        if IsNullGuid(BatchId) then
+            exit;
+        if Database.IsInWriteTransaction() then
+            Error(WaitWriteTransactionErr);
+
+        Batch.ReadIsolation := IsolationLevel::ReadUncommitted;
+        if not Batch.Get(BatchId) then
+            exit;
+        if Batch.Status <> "PW Batch Status"::Running then
+            exit;
+
+        RecoverDeadSessions(Batch);
+        if not HasUnfinishedChunks(BatchId) then
+            RecountBatchCounters(BatchId);
     end;
 
     /// <summary>
@@ -497,24 +534,8 @@ codeunit 99000 "PW Batch Coordinator"
     /// <param name="Errors">Populated with error messages from failed chunks.</param>
     /// <returns>True if all chunks completed successfully; false on failure or partial failure.</returns>
     procedure RunAndWaitForList(WorkerType: Enum "PW Worker Type"; Items: List of [Text]; BasePayload: JsonObject; AutoCleanup: Boolean; var Results: List of [JsonObject]; var Errors: List of [Text]): Boolean
-    var
-        BatchId: Guid;
-        Success: Boolean;
     begin
-        BatchId := RunForList(WorkerType, Items, BasePayload);
-        if IsNullGuid(BatchId) then begin
-            Clear(Results);
-            Clear(Errors);
-            exit(true);
-        end;
-
-        Success := WaitForCompletion(BatchId);
-        GetResults(BatchId, Results);
-        GetErrors(BatchId, Errors);
-
-        if AutoCleanup then
-            Cleanup(BatchId);
-        exit(Success);
+        exit(FinishRun(RunForList(WorkerType, Items, BasePayload), AutoCleanup, Results, Errors));
     end;
 
     /// <summary>
@@ -563,24 +584,8 @@ codeunit 99000 "PW Batch Coordinator"
     /// <param name="Errors">Populated with error messages from failed chunks.</param>
     /// <returns>True if all chunks completed successfully; false on failure or partial failure.</returns>
     procedure RunAndWaitForRecords(WorkerType: Enum "PW Worker Type"; var RecRef: RecordRef; BasePayload: JsonObject; AutoCleanup: Boolean; var Results: List of [JsonObject]; var Errors: List of [Text]): Boolean
-    var
-        BatchId: Guid;
-        Success: Boolean;
     begin
-        BatchId := RunForRecords(WorkerType, RecRef, BasePayload);
-        if IsNullGuid(BatchId) then begin
-            Clear(Results);
-            Clear(Errors);
-            exit(true);
-        end;
-
-        Success := WaitForCompletion(BatchId);
-        GetResults(BatchId, Results);
-        GetErrors(BatchId, Errors);
-
-        if AutoCleanup then
-            Cleanup(BatchId);
-        exit(Success);
+        exit(FinishRun(RunForRecords(WorkerType, RecRef, BasePayload), AutoCleanup, Results, Errors));
     end;
 
     /// <summary>
@@ -616,24 +621,8 @@ codeunit 99000 "PW Batch Coordinator"
     /// <param name="Errors">Populated with error messages from failed chunks.</param>
     /// <returns>True if all chunks completed successfully; false on failure or partial failure.</returns>
     procedure RunAndWaitForChunks(WorkerType: Enum "PW Worker Type"; Chunks: List of [JsonObject]; AutoCleanup: Boolean; var Results: List of [JsonObject]; var Errors: List of [Text]): Boolean
-    var
-        BatchId: Guid;
-        Success: Boolean;
     begin
-        BatchId := RunForChunks(WorkerType, Chunks);
-        if IsNullGuid(BatchId) then begin
-            Clear(Results);
-            Clear(Errors);
-            exit(true);
-        end;
-
-        Success := WaitForCompletion(BatchId);
-        GetResults(BatchId, Results);
-        GetErrors(BatchId, Errors);
-
-        if AutoCleanup then
-            Cleanup(BatchId);
-        exit(Success);
+        exit(FinishRun(RunForChunks(WorkerType, Chunks), AutoCleanup, Results, Errors));
     end;
 
     /// <summary>
@@ -645,11 +634,99 @@ codeunit 99000 "PW Batch Coordinator"
         Batch: Record "PW Batch";
         Chunk: Record "PW Batch Chunk";
     begin
-        Chunk.SetRange("Batch Id", BatchId);
-        Chunk.DeleteAll();
-
+        // A dispatcher may be updating the counters right now — without UpdLock
+        // the delete could fail because the row changed after it was read.
+        Batch.ReadIsolation := IsolationLevel::UpdLock;
         if Batch.Get(BatchId) then
             Batch.Delete();
+
+        Chunk.SetRange("Batch Id", BatchId);
+        Chunk.DeleteAll();
+    end;
+
+    local procedure FinishRun(BatchId: Guid; AutoCleanup: Boolean; var Results: List of [JsonObject]; var Errors: List of [Text]): Boolean
+    var
+        Success: Boolean;
+    begin
+        if IsNullGuid(BatchId) then begin
+            Clear(Results);
+            Clear(Errors);
+            exit(true);
+        end;
+
+        Success := WaitForCompletion(BatchId);
+        GetResults(BatchId, Results);
+        GetErrors(BatchId, Errors);
+
+        if AutoCleanup then begin
+            Cleanup(BatchId);
+            // Leave the caller without an open write transaction — otherwise
+            // the next RunFor* or WaitForCompletion call would be rejected.
+            Commit();
+        end;
+        exit(Success);
+    end;
+
+    local procedure AssertRecordRefSupported(var RecRef: RecordRef)
+    begin
+        if RecRef.IsTemporary() then
+            Error(TemporaryRecordRefErr);
+        if RecRef.MarkedOnly() then
+            Error(MarkedOnlyRecordRefErr);
+        if not (RecRef.CurrentCompany() in ['', CompanyName()]) then
+            Error(OtherCompanyRecordRefErr, RecRef.CurrentCompany());
+    end;
+
+    local procedure SplitIntoRanges(var RecRef: RecordRef; TotalCount: Integer; ChunkSize: Integer; var StartPositions: List of [Text]; var EndPositions: List of [Text]; var RangeSizes: List of [Integer])
+    var
+        RangeRef: RecordRef;
+        Remaining: Integer;
+        Steps: Integer;
+    begin
+        // Duplicate keeps the caller's cursor where it is.
+        RangeRef := RecRef.Duplicate();
+        RangeRef.SetLoadFields(RangeRef.KeyIndex(1).FieldIndex(1).Number());
+        if not RangeRef.FindSet() then
+            exit;
+
+        Remaining := TotalCount;
+        repeat
+            StartPositions.Add(RangeRef.GetPosition(false));
+
+            Steps := ChunkSize - 1;
+            if Steps > Remaining - 1 then
+                Steps := Remaining - 1;
+            if Steps > 0 then
+                Steps := RangeRef.Next(Steps);
+
+            EndPositions.Add(RangeRef.GetPosition(false));
+            RangeSizes.Add(Steps + 1);
+            Remaining -= Steps + 1;
+            if Remaining <= 0 then
+                exit;
+        until RangeRef.Next() = 0;
+    end;
+
+    local procedure GetOtherFilterGroupViews(var RecRef: RecordRef) Views: JsonArray
+    var
+        GroupView: JsonObject;
+        OriginalGroup: Integer;
+        Group: Integer;
+    begin
+        // GetView only covers the active filter group. Pages keep their fixed
+        // filters in other groups, and -1 holds cross-column (OR) filters.
+        OriginalGroup := RecRef.FilterGroup();
+        for Group := -1 to 255 do
+            if Group <> OriginalGroup then begin
+                RecRef.FilterGroup(Group);
+                if RecRef.HasFilter() then begin
+                    Clear(GroupView);
+                    GroupView.Add('Group', Group);
+                    GroupView.Add('View', RecRef.GetView(false));
+                    Views.Add(GroupView);
+                end;
+            end;
+        RecRef.FilterGroup(OriginalGroup);
     end;
 
     local procedure GuardNoWriteTransaction()
@@ -712,31 +789,12 @@ codeunit 99000 "PW Batch Coordinator"
                 Error(ReservedKeyErr, PayloadKey);
     end;
 
-    local procedure ShouldCheckDeadSessions(StartTime: DateTime): Boolean
-    var
-        ArmDelay: Duration;
-    begin
-        if SessionTimeoutMs <= 0 then
-            exit(false);
-        // Arm after session timeout + 2s margin for session startup overhead.
-        // Duration arithmetic avoids Integer overflow near MaxInt timeouts.
-        ArmDelay := SessionTimeoutMs;
-        ArmDelay += 2000;
-        if (CurrentDateTime() - StartTime) <= ArmDelay then
-            exit(false);
-        // Sessions start — and die — at different times (queued sessions,
-        // staggered starts), so re-check periodically rather than once.
-        exit(CurrentDateTime() >= NextDeadSessionCheckAt);
-    end;
-
-    local procedure RecoverDeadSessions(BatchId: Guid)
+    local procedure RecoverDeadSessions(Batch: Record "PW Batch")
     var
         Chunk: Record "PW Batch Chunk";
         AnyRecovered: Boolean;
     begin
-        NextDeadSessionCheckAt := CurrentDateTime() + 2000;
-
-        Chunk.SetRange("Batch Id", BatchId);
+        Chunk.SetRange("Batch Id", Batch.Id);
         Chunk.SetFilter(Status, '%1|%2', "PW Chunk Status"::Pending, "PW Chunk Status"::Running);
         // Pending chunks carry the session id stored by StartBatch. A session id
         // of 0 means the session never started — the failed-to-start path in
@@ -744,7 +802,7 @@ codeunit 99000 "PW Batch Coordinator"
         Chunk.SetFilter("Session Id", '<>0');
         if Chunk.FindSet() then
             repeat
-                if not Session.IsSessionActive(Chunk."Session Id") then
+                if IsChunkSessionDead(Batch, Chunk) then
                     if MarkDeadChunkFailed(Chunk."Batch Id", Chunk."Chunk Index") then
                         AnyRecovered := true;
             until Chunk.Next() = 0;
@@ -753,8 +811,52 @@ codeunit 99000 "PW Batch Coordinator"
             // Persist failed chunk statuses and release their row locks
             // before taking the batch UpdLock in RecountBatchCounters.
             Commit();
-            RecountBatchCounters(BatchId);
+            RecountBatchCounters(Batch.Id);
         end;
+    end;
+
+    local procedure IsChunkSessionDead(Batch: Record "PW Batch"; Chunk: Record "PW Batch Chunk"): Boolean
+    var
+        ActiveSession: Record "Active Session";
+        Since: DateTime;
+        TimeoutMs: Integer;
+    begin
+        TimeoutMs := Batch."Session Timeout (ms)";
+        if TimeoutMs = 0 then
+            TimeoutMs := SessionTimeoutMs;
+
+        // A Pending chunk may belong to a session still waiting in the server
+        // queue, so an inactive session proves nothing until the timeout passes.
+        if Chunk.Status = "PW Chunk Status"::Pending then
+            if not HasTimedOut(Batch."Created At", TimeoutMs, 2000) then
+                exit(false);
+
+        if Chunk."Server Instance Id" = ServiceInstanceId() then
+            exit(not Session.IsSessionActive(Chunk."Session Id"));
+
+        // IsSessionActive only sees sessions on the local server instance.
+        if not ActiveSession.Get(Chunk."Server Instance Id", Chunk."Session Id") then
+            exit(true);
+
+        // A crashed server may leave its Active Session rows behind, so fall back
+        // to the timeout. The wide margin allows for clock differences and a slow
+        // session kill.
+        Since := Chunk."Started At";
+        if Chunk.Status = "PW Chunk Status"::Pending then
+            Since := Batch."Created At";
+        exit(HasTimedOut(Since, TimeoutMs, 60000));
+    end;
+
+    local procedure HasTimedOut(Since: DateTime; TimeoutMs: Integer; MarginMs: Integer): Boolean
+    var
+        Limit: Duration;
+    begin
+        if (TimeoutMs <= 0) or (Since = 0DT) then
+            exit(false);
+        // Duration arithmetic avoids Integer overflow near MaxInt timeouts.
+        Limit := TimeoutMs;
+        Limit += MarginMs;
+        exit((CurrentDateTime() - Since) > Limit);
     end;
 
     local procedure MarkDeadChunkFailed(BatchId: Guid; ChunkIdx: Integer): Boolean
@@ -778,19 +880,24 @@ codeunit 99000 "PW Batch Coordinator"
         exit(true);
     end;
 
-    local procedure ReconcileStalledBatch(BatchId: Guid)
+    local procedure HasUnfinishedChunks(BatchId: Guid): Boolean
     var
         Chunk: Record "PW Batch Chunk";
+    begin
+        Chunk.ReadIsolation := IsolationLevel::ReadCommitted;
+        Chunk.SetRange("Batch Id", BatchId);
+        Chunk.SetFilter(Status, '%1|%2', "PW Chunk Status"::Pending, "PW Chunk Status"::Running);
+        exit(not Chunk.IsEmpty());
+    end;
+
+    local procedure ReconcileStalledBatch(BatchId: Guid)
     begin
         // A dispatcher that dies between committing its chunk status and updating
         // the batch counters leaves the batch Running forever. If every chunk has
         // a committed terminal status while the batch still says Running, recount.
         // Requiring the condition on two consecutive polls avoids grabbing the
         // batch UpdLock while the last dispatcher is about to update it anyway.
-        Chunk.ReadIsolation := IsolationLevel::ReadCommitted;
-        Chunk.SetRange("Batch Id", BatchId);
-        Chunk.SetFilter(Status, '%1|%2', "PW Chunk Status"::Pending, "PW Chunk Status"::Running);
-        if not Chunk.IsEmpty() then begin
+        if HasUnfinishedChunks(BatchId) then begin
             StalledBatchSeen := false;
             exit;
         end;
@@ -806,8 +913,8 @@ codeunit 99000 "PW Batch Coordinator"
 
     /// <summary>
     /// Recounts chunk statuses and updates batch counters with UpdLock serialization.
-    /// Shared by StartBatch (failed-to-start recovery), RecoverDeadSessions and
-    /// ReconcileStalledBatch. Same pattern as UpdateBatchCounters in PW Task Dispatcher.
+    /// Shared by StartBatch (failed-to-start recovery), RecoverDeadSessions,
+    /// ReconcileStalledBatch and Recover. Same pattern as UpdateBatchCounters in PW Task Dispatcher.
     /// </summary>
     local procedure RecountBatchCounters(BatchId: Guid)
     var
@@ -856,6 +963,7 @@ codeunit 99000 "PW Batch Coordinator"
         Batch."Worker Type" := WorkerType;
         Batch."Total Chunks" := TotalChunks;
         Batch."Timeout Seconds" := BatchTimeoutSeconds;
+        Batch."Session Timeout (ms)" := SessionTimeoutMs;
         Batch."Created At" := CurrentDateTime();
         Batch."Company Name" := CopyStr(CompanyName(), 1, MaxStrLen(Batch."Company Name"));
         Batch.Insert();
@@ -941,6 +1049,7 @@ codeunit 99000 "PW Batch Coordinator"
         if Chunk.Status <> "PW Chunk Status"::Pending then
             exit;
         Chunk."Session Id" := NewSessionId;
+        Chunk."Server Instance Id" := ServiceInstanceId();
         Chunk.Modify();
     end;
 }

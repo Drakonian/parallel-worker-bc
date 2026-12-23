@@ -21,6 +21,7 @@ codeunit 99002 "PW Task Dispatcher"
 
         Rec.Status := "PW Chunk Status"::Running;
         Rec."Session Id" := SessionId();
+        Rec."Server Instance Id" := ServiceInstanceId();
         Rec."Started At" := CurrentDateTime();
         Rec.Modify();
         // Must commit Running status before Codeunit.Run.
@@ -34,28 +35,19 @@ codeunit 99002 "PW Task Dispatcher"
         // If the worker accidentally modifies records and then errors,
         // Codeunit.Run ensures those partial writes are reverted.
         ClearLastError();
-        if Codeunit.Run(Codeunit::"PW Worker Runner", Rec) then begin
-            // Worker succeeded — results already saved by PW Worker Runner.
-            // Re-read to pick up changes made inside Codeunit.Run.
-            // The chunk disappears if the caller ran Cleanup mid-batch —
-            // nothing left to persist.
-            if not Rec.Get(Rec."Batch Id", Rec."Chunk Index") then
-                exit;
-            Rec.Status := "PW Chunk Status"::Completed;
-            Rec."Completed At" := CurrentDateTime();
-            Rec.Modify();
-            // Persist chunk's Completed status before updating batch counters.
-            // If UpdateBatchCounters fails (e.g. lock timeout on PW Batch),
-            // the chunk is still correctly marked as Completed.
-            // WaitForCompletion reconciles the counters if no chunk finishes after this one.
-            Commit();
-        end else begin
+        // On success PW Worker Runner has already committed the Completed status
+        // together with the worker's own changes. If the counter update below
+        // fails, WaitForCompletion or Recover reconciles the counters.
+        if not Codeunit.Run(Codeunit::"PW Worker Runner", Rec) then begin
             // Worker failed — Codeunit.Run rolled back all DB changes.
             // Capture the error before any further record operations,
-            // then re-read to ensure Rec is clean, consistent with the success branch.
+            // then re-read to ensure Rec is clean.
             ErrorText := GetLastErrorText();
             ErrorCallStack := GetLastErrorCallStack();
             if not Rec.Get(Rec."Batch Id", Rec."Chunk Index") then
+                exit;
+            // Dead-session recovery already failed this chunk — keep its error.
+            if Rec.Status <> "PW Chunk Status"::Running then
                 exit;
             Rec."Error Message" := CopyStr(ErrorText, 1, MaxStrLen(Rec."Error Message"));
             WriteFullErrorMessage(Rec, ErrorText);

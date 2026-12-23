@@ -5,19 +5,20 @@ codeunit 99208 "PW Test Record Worker" implements "PW IParallel Worker"
     procedure Execute(var Ctx: Codeunit "PW Chunk Context")
     var
         RecRef: RecordRef;
-        ChunkSize: Integer;
         Count: Integer;
+        Positions: JsonArray;
         Result: JsonObject;
     begin
         Ctx.GetRecordRef(RecRef);
-        ChunkSize := Ctx.GetChunkSize();
 
         repeat
             Count += 1;
-        until (RecRef.Next() = 0) or (Count >= ChunkSize);
+            Positions.Add(RecRef.GetPosition(false));
+        until not Ctx.NextRecord(RecRef);
 
         Result.Add('ChunkIndex', Ctx.GetChunkIndex());
         Result.Add('RecordCount', Count);
+        Result.Add('Positions', Positions);
         Ctx.SetResult(Result);
     end;
 }

@@ -20,4 +20,9 @@ enumextension 99201 "PW Test Worker Type" extends "PW Worker Type"
         Caption = 'Test Record Worker';
         Implementation = "PW IParallel Worker" = "PW Test Record Worker";
     }
+    value(99205; TestWriteWorker)
+    {
+        Caption = 'Test Write Worker';
+        Implementation = "PW IParallel Worker" = "PW Test Write Worker";
+    }
 }
