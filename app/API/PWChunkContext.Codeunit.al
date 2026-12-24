@@ -10,11 +10,13 @@ codeunit 99001 "PW Chunk Context"
         Results: JsonArray;
         BatchId: Guid;
         ChunkIndex: Integer;
+        RecordsVisited: Integer;
         IsInitialized: Boolean;
         KeyNotFoundErr: Label 'Key "%1" not found in chunk input.', Comment = '%1 = JSON key name';
         NotRecordChunkErr: Label 'This chunk was not created via RunForRecords.';
+        NoCurrentRecordErr: Label 'Call GetRecordRef before NextRecord.';
         NotInitializedErr: Label 'Chunk context has not been initialized.';
-        RecordSetChangedErr: Label 'The chunk''s record range no longer matches the data: the filtered record set is empty or has shrunk since the batch was created.';
+        RecordSetChangedErr: Label 'The chunk''s record range no longer matches the data: records in the range were added, removed or moved since the batch was created.';
 
     procedure Init(var Chunk: Record "PW Batch Chunk")
     var
@@ -24,6 +26,7 @@ codeunit 99001 "PW Chunk Context"
         ChunkIndex := Chunk."Chunk Index";
         Clear(InputJson);
         Clear(Results);
+        RecordsVisited := 0;
 
         Chunk.CalcFields("Input Payload");
         if Chunk."Input Payload".HasValue() then begin
@@ -186,31 +189,41 @@ codeunit 99001 "PW Chunk Context"
     /// <param name="RecRef">The RecordRef that will be opened and positioned on the chunk's starting record.</param>
     /// <remarks>Only valid for chunks created by RunForRecords. Errors if called on a non-record chunk.</remarks>
     procedure GetRecordRef(var RecRef: RecordRef)
-    var
-        TableNo: Integer;
-        FilterView: Text;
-        StartIndex: Integer;
     begin
         if not IsRecordChunk() then
             Error(NotRecordChunkErr);
 
-        TableNo := GetIntInput('$TableNo');
-        StartIndex := GetIntInput('$StartIndex');
+        AssertRangeUnchanged();
+        RecRef.Open(GetIntInput('$TableNo'));
+        GoToChunkStart(RecRef);
+        RecordsVisited := 1;
+    end;
 
-        RecRef.Open(TableNo);
+    /// <summary>
+    /// Moves to the next record of this chunk's range. Use it instead of RecRef.Next() to loop over the chunk.
+    /// </summary>
+    /// <param name="RecRef">The RecordRef returned by GetRecordRef.</param>
+    /// <returns>True if RecRef is on the next record; false if the whole chunk has been visited.</returns>
+    /// <remarks>Errors if the range changed while the chunk was processing, so that the chunk rolls back instead of processing another chunk's records.</remarks>
+    procedure NextRecord(var RecRef: RecordRef): Boolean
+    begin
+        if not IsRecordChunk() then
+            Error(NotRecordChunkErr);
+        if RecordsVisited = 0 then
+            Error(NoCurrentRecordErr);
 
-        FilterView := GetTextInput('$FilterView');
-        if FilterView <> '' then
-            RecRef.SetView(FilterView);
-
-        // Chunk ranges are positional — if records were inserted or deleted
-        // since the batch was created, the ranges no longer match the data.
-        // Fail loudly instead of silently processing another chunk's records.
-        if not RecRef.FindSet() then
+        if RecordsVisited >= GetChunkSize() then
+            exit(false);
+        if RecRef.Next() = 0 then
             Error(RecordSetChangedErr);
-        if StartIndex > 1 then
-            if RecRef.Next(StartIndex - 1) <> StartIndex - 1 then
+        RecordsVisited += 1;
+
+        // If a record entered or left the range, counting ends on the wrong
+        // record. Check on arrival, before the worker can process it.
+        if RecordsVisited = GetChunkSize() then
+            if RecRef.GetPosition(false) <> GetTextInput('$EndPosition') then
                 Error(RecordSetChangedErr);
+        exit(true);
     end;
 
     /// <summary>
@@ -241,6 +254,53 @@ codeunit 99001 "PW Chunk Context"
     begin
         CheckInitialized();
         Results.Add(Result);
+    end;
+
+    local procedure AssertRangeUnchanged()
+    var
+        RangeRef: RecordRef;
+        Steps: Integer;
+    begin
+        // Other chunks and users may change the table while this chunk waits to
+        // start. Fail loudly unless the range still has the same start, end and size.
+        RangeRef.Open(GetIntInput('$TableNo'));
+        RangeRef.SetLoadFields(RangeRef.KeyIndex(1).FieldIndex(1).Number());
+        GoToChunkStart(RangeRef);
+        Steps := GetChunkSize() - 1;
+        if Steps > 0 then
+            if RangeRef.Next(Steps) <> Steps then
+                Error(RecordSetChangedErr);
+        if RangeRef.GetPosition(false) <> GetTextInput('$EndPosition') then
+            Error(RecordSetChangedErr);
+    end;
+
+    local procedure GoToChunkStart(var RecRef: RecordRef)
+    begin
+        ApplyFilters(RecRef);
+
+        // Get loads the sort key values but ignores filters. Find('=') then
+        // confirms that the record is still inside the filtered set.
+        RecRef.SetPosition(GetTextInput('$StartPosition'));
+        if not RecRef.Get(RecRef.RecordId()) then
+            Error(RecordSetChangedErr);
+        if not RecRef.Find('=') then
+            Error(RecordSetChangedErr);
+    end;
+
+    local procedure ApplyFilters(var RecRef: RecordRef)
+    var
+        Token: JsonToken;
+        GroupView: JsonObject;
+    begin
+        foreach Token in GetInputArray('$FilterGroupViews') do begin
+            GroupView := Token.AsObject();
+            RecRef.FilterGroup(GroupView.GetInteger('Group'));
+            RecRef.SetView(GroupView.GetText('View'));
+        end;
+
+        RecRef.FilterGroup(GetIntInput('$FilterGroup'));
+        RecRef.SetView(GetTextInput('$FilterView'));
+        RecRef.FilterGroup(0);
     end;
 
     local procedure CheckInitialized()

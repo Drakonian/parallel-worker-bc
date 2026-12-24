@@ -91,7 +91,7 @@ codeunit 99102 "PW Sample Runner"
 
     /// <summary>
     /// RunForRecords example: splits a table's records across threads and counts them.
-    /// Demonstrates GetRecordRef + GetChunkSize worker pattern.
+    /// Demonstrates GetRecordRef + NextRecord worker pattern.
     /// </summary>
     procedure RunRecordCount(TableNo: Integer; ThreadCount: Integer;
         var StatusText: Text; var ElapsedMs: BigInteger; var ChunkDetails: Text)
@@ -245,6 +245,7 @@ codeunit 99102 "PW Sample Runner"
         if IsNullGuid(BatchId) then
             exit('No batch started.');
 
+        Coordinator.Recover(BatchId);
         exit(StrSubstNo(ProgressLbl,
             Coordinator.GetStatus(BatchId),
             Coordinator.GetCompletedChunks(BatchId),
@@ -264,6 +265,7 @@ codeunit 99102 "PW Sample Runner"
         if IsNullGuid(BatchId) then
             exit(false);
 
+        Coordinator.Recover(BatchId);
         if not Coordinator.IsFinished(BatchId) then begin
             StatusText := 'Batch is still running.';
             exit(false);

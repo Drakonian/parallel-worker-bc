@@ -214,5 +214,41 @@
         "codeunitId":  99209,
         "codeunitName":  "PW Integration Test",
         "method":  "CleanupWhileSessionsRunningIsSafe"
+    },
+    {
+        "bug":  "Need to set isolation disabled test runner. Currently not supported by AL-Go.",
+        "codeunitId":  99209,
+        "codeunitName":  "PW Integration Test",
+        "method":  "RunForRecordsKeepsFiltersFromOtherGroups"
+    },
+    {
+        "bug":  "Need to set isolation disabled test runner. Currently not supported by AL-Go.",
+        "codeunitId":  99209,
+        "codeunitName":  "PW Integration Test",
+        "method":  "RunAndWaitWithAutoCleanupCanRunTwice"
+    },
+    {
+        "bug":  "Need to set isolation disabled test runner. Currently not supported by AL-Go.",
+        "codeunitId":  99209,
+        "codeunitName":  "PW Integration Test",
+        "method":  "RunForRecordsVisitsEachRecordOnce"
+    },
+    {
+        "bug":  "Need to set isolation disabled test runner. Currently not supported by AL-Go.",
+        "codeunitId":  99209,
+        "codeunitName":  "PW Integration Test",
+        "method":  "LongWorkerCompletesWithoutSessionTimeout"
+    },
+    {
+        "bug":  "Need to set isolation disabled test runner. Currently not supported by AL-Go.",
+        "codeunitId":  99209,
+        "codeunitName":  "PW Integration Test",
+        "method":  "RunStoresRecoveryData"
+    },
+    {
+        "bug":  "Need to set isolation disabled test runner. Currently not supported by AL-Go.",
+        "codeunitId":  99209,
+        "codeunitName":  "PW Integration Test",
+        "method":  "ChunkStatusMatchesSavedWork"
     }
 ]

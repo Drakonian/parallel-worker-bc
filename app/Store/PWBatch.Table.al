@@ -56,6 +56,11 @@ table 99000 "PW Batch"
             Caption = 'Company Name';
             DataClassification = SystemMetadata;
         }
+        field(11; "Session Timeout (ms)"; Integer)
+        {
+            Caption = 'Session Timeout (ms)';
+            DataClassification = SystemMetadata;
+        }
     }
 
     keys

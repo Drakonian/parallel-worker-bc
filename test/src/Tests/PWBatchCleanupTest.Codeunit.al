@@ -127,6 +127,55 @@ codeunit 99203 "PW Batch Cleanup Test"
     end;
 
     [Test]
+    procedure OnRunRecoversAbandonedBatch()
+    // [SCENARIO 5.10] OnRun finishes an old Running batch whose session died, so a later run can delete it
+    var
+        Cleanup: Codeunit "PW Batch Cleanup";
+        Coordinator: Codeunit "PW Batch Coordinator";
+        Batch: Record "PW Batch";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        Batch.Get(BatchId);
+        Batch."Created At" := CurrentDateTime() - (48 * 3600000);
+        Batch.Modify();
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Running, 99999999);
+        Commit(); // Recovery is skipped inside a write transaction
+
+        Cleanup.Run();
+
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Failed,
+            'Abandoned batch should be marked Failed');
+        LibraryAssert.IsTrue(Batch.Get(BatchId), 'A batch that was just recovered should be kept');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
+    procedure OnRunLeavesRecentRunningBatch()
+    // [SCENARIO 5.11] OnRun does not recover a batch younger than 24 hours
+    var
+        Cleanup: Codeunit "PW Batch Cleanup";
+        Coordinator: Codeunit "PW Batch Coordinator";
+        BatchId: Guid;
+    begin
+        BatchId := TestHelper.CreateBatchEx("PW Batch Status"::Running, 1, 0, 0);
+        TestHelper.CreateChunkWithSession(BatchId, 1, "PW Chunk Status"::Running, 99999999);
+        Commit(); // Recovery is skipped inside a write transaction
+
+        Cleanup.Run();
+
+        LibraryAssert.IsTrue(
+            Coordinator.GetStatus(BatchId) = "PW Batch Status"::Running,
+            'Recent batch should not be touched');
+
+        Coordinator.Cleanup(BatchId);
+        Commit();
+    end;
+
+    [Test]
     procedure CleanupOlderThanLargeHoursDoesNotOverflow()
     // [SCENARIO 5.9] Hours large enough to overflow 32-bit millisecond math
     // (Hours * 3600000 > MaxInt at ~596 hours) is handled without a runtime error
